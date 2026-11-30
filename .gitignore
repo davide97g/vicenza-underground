@@ -1,0 +1,7 @@
+.godot/
+build/
+*.tmp
+.DS_Store
+*.uid.tmp
+.claude/
+__pycache__/

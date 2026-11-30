@@ -1,0 +1,6 @@
+{
+  "project": "davide97g/vicenza-underground",
+  "channel": "html5",
+  "build": "godot --headless --path . --export-release Web build/web/index.html",
+  "dist": "build/web"
+}
