@@ -1,10 +1,10 @@
 extends Camera3D
 ## Racing chase camera: low and tight, springs behind the car's *velocity* (so a drift
 ## shows the car sideways), leans into turns, pulls back and widens FOV with speed,
-## kicks on nitro and shakes at very high speed / on hits. C cycles chase / far / bonnet.
+## kicks on nitro and shakes at very high speed / on hits. C cycles the MODES (name shown on the HUD).
 
 var target: RigidBody3D
-var mode := 0                        ## 0 chase, 1 far chase, 2 bonnet
+var mode := 0                        ## index in MODES
 var shake := 0.0
 
 var _pos := Vector3.ZERO
@@ -14,10 +14,12 @@ var _fov := 68.0
 var _t := 0.0
 var _noise := FastNoiseLite.new()
 
+## ahead: how far past the car the camera looks (m, + speed). bonnet: rigid on the car.
 const MODES := [
-	{"dist": 5.6, "height": 1.75, "look_h": 1.0, "fov": 66.0},
-	{"dist": 8.0, "height": 2.6, "look_h": 1.1, "fov": 62.0},
-	{"dist": -0.4, "height": 1.05, "look_h": 1.0, "fov": 74.0},
+	{"name": "ALTA", "dist": 6.8, "height": 3.1, "look_h": 1.5, "ahead": 9.0, "fov": 68.0},
+	{"name": "BASSA", "dist": 5.6, "height": 1.75, "look_h": 1.0, "ahead": 4.0, "fov": 66.0},
+	{"name": "LONTANA", "dist": 10.0, "height": 4.4, "look_h": 1.6, "ahead": 12.0, "fov": 62.0},
+	{"name": "COFANO", "dist": -0.4, "height": 1.05, "look_h": 1.0, "ahead": 6.0, "fov": 74.0, "bonnet": true},
 ]
 
 
@@ -32,6 +34,7 @@ func snap() -> void:
 	if target == null:
 		return
 	_yaw_dir = -target.global_basis.z
+	mode = clampi(mode, 0, MODES.size() - 1)
 	var m: Dictionary = MODES[mode]
 	_pos = target.global_position - _yaw_dir * m["dist"] + Vector3.UP * m["height"]
 	_look = target.global_position + _yaw_dir * 6.0
@@ -42,6 +45,10 @@ func snap() -> void:
 func cycle() -> void:
 	mode = (mode + 1) % MODES.size()
 	snap()
+
+
+func mode_name() -> String:
+	return str(MODES[mode]["name"])
 
 
 func _process(delta: float) -> void:
@@ -56,7 +63,7 @@ func _process(delta: float) -> void:
 	var spd := v.length()
 	var kmh := spd * 3.6
 	var nos: bool = target.get("nos_active")
-	if mode == 2:
+	if m.get("bonnet", false):
 		# Bonnet cam: rigid with a little lag in pitch for weight.
 		global_transform = xf * Transform3D(Basis(), Vector3(0, m["height"], m["dist"]))
 		var tgt_fov: float = m["fov"] + clampf(kmh / 300.0, 0.0, 1.0) * 18.0 + (8.0 if nos else 0.0)
@@ -99,7 +106,7 @@ func _process(delta: float) -> void:
 	# Look target ahead of the car, leaning with yaw rate.
 	var yaw_rate: float = target.angular_velocity.y
 	var side := _yaw_dir.cross(Vector3.UP).normalized()
-	var look_t: Vector3 = xf.origin + Vector3.UP * m["look_h"] + _yaw_dir * (4.0 + speed_k * 4.0) - side * yaw_rate * 0.6
+	var look_t: Vector3 = xf.origin + Vector3.UP * m["look_h"] + _yaw_dir * (float(m["ahead"]) + speed_k * 4.0) - side * yaw_rate * 0.6
 	_look = _look.lerp(look_t, 1.0 - exp(-delta * 12.0))
 	look_at(_look, Vector3.UP)
 	rotate_object_local(Vector3.FORWARD, clampf(-yaw_rate * 0.035, -0.06, 0.06))

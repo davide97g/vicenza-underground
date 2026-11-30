@@ -42,6 +42,9 @@ var _glass_mat: ShaderMaterial
 var _rim_mat: StandardMaterial3D
 var _caliper_mat: StandardMaterial3D
 var _neon: Array[OmniLight3D] = []
+## Rivals: no headlight shadow, no underglow light (strip only), one headlight. Every light is
+## an extra draw pass per lit object in the Compatibility renderer; shadows render the scene again.
+var lite_lights := false
 var _neon_strip: MeshInstance3D
 var _head_lights: Array[SpotLight3D] = []
 var _tail_mat: StandardMaterial3D
@@ -299,8 +302,14 @@ func _apply() -> void:
 	_neon_mode = int(cfg.get("neon_mode", 0))
 	var nc := Color(cfg.get("neon_color", "#00e5ff"))
 	for l in _neon:
-		l.visible = neon_on
+		l.visible = neon_on and not lite_lights
 		l.light_color = nc
+	if lite_lights and _head_lights.size() == 2:
+		_head_lights[0].shadow_enabled = false
+		_head_lights[1].queue_free()
+		_head_lights.remove_at(1)
+		_head_lights[0].position.x = 0.0
+		_head_lights[0].light_energy = 8.0
 	if _neon_strip:
 		_neon_strip.visible = neon_on
 		var m := _neon_strip.material_override as StandardMaterial3D
@@ -337,7 +346,7 @@ func _build_lights() -> void:
 		hl.spot_range = 55.0
 		hl.spot_angle = 26.0
 		hl.spot_attenuation = 0.7
-		hl.shadow_enabled = side < 0
+		hl.shadow_enabled = side < 0 and not OS.has_feature("web")
 		hl.light_volumetric_fog_energy = 1.6
 		var e: Node3D = _empties.get("headlight_L" if side < 0 else "headlight_R")
 		hl.position = e.position if e else Vector3(side * 0.6, 0.65, -car_length * 0.5)
@@ -529,7 +538,7 @@ func _animate_lamps(delta: float) -> void:
 		l.visible = lamp > 0.9
 	if _head_mat:
 		_head_mat.emission_energy_multiplier = lerpf(0.15, 6.0, lamp)
-	if _neon.is_empty() or not _neon[0].visible:
+	if _neon.is_empty() or not _neon[0].visible or lite_lights:
 		return
 	_neon_t += delta
 	var e0 := 3.0

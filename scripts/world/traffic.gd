@@ -411,8 +411,9 @@ func _spawn(kind: String, s: float, lane: int, lat: float) -> void:
 	sl.spot_attenuation = 1.2
 	sl.shadow_enabled = false
 	sl.distance_fade_enabled = true
-	sl.distance_fade_begin = 110.0
-	sl.distance_fade_length = 30.0
+	sl.distance_fade_begin = 45.0     # each light is a draw pass per lit object (Compatibility)
+	sl.visible = not OS.has_feature("web")
+	sl.distance_fade_length = 20.0
 	sl.position = hp + Vector3(0, 0.1, -0.25)
 	sl.rotation.x = -0.12
 	body.add_child(sl)

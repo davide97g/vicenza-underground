@@ -34,6 +34,8 @@ var _center_t := 0.0
 var _speed_fx: ColorRect
 var _map_pts: PackedVector2Array = []
 var _map_xf := Transform2D()
+var _street: Label               ## street the player is on (top left, set_street)
+var _street_bar: ColorRect
 var _gaps: Label                 ## +1,2 s to the car ahead / -0,8 s to the one behind
 var _turn: Control               ## turn arrow before a sharp bend
 var _turn_dir := 0.0             ## -1 left, +1 right, 0 none
@@ -65,13 +67,23 @@ func _ready() -> void:
 	_map.draw.connect(_draw_map)
 	_map.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_root.add_child(_map)
+	_street_bar = ColorRect.new()
+	_street_bar.color = UiTheme.LIME
+	_street_bar.position = Vector2(44, 26)
+	_street_bar.size = Vector2(8, 46)
+	_street_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_street_bar.visible = false
+	_root.add_child(_street_bar)
+	_street = _lbl(UiTheme.title_font(), 44, UiTheme.WHITE)
+	_street.position = Vector2(66, 18)
+	_street.add_theme_constant_override("outline_size", 10)
 	_top_left = _lbl(UiTheme.heavy_font(), 104, UiTheme.WHITE)
-	_top_left.position = Vector2(44, 6)
+	_top_left.position = Vector2(44, 74)
 	_top_left.add_theme_constant_override("outline_size", 12)
 	_top_left_small = _lbl(UiTheme.heavy_font(), 30, UiTheme.CYAN)
-	_top_left_small.position = Vector2(50, 128)
+	_top_left_small.position = Vector2(50, 196)
 	_gaps = _lbl(UiTheme.num_font(), 26, UiTheme.WHITE)
-	_gaps.position = Vector2(50, 170)
+	_gaps.position = Vector2(50, 238)
 	_gaps.size = Vector2(420, 70)
 	_turn = Control.new()
 	_turn.set_anchors_preset(Control.PRESET_CENTER_TOP)
@@ -333,6 +345,18 @@ func _process(delta: float) -> void:
 	_map.queue_redraw()
 	_turn_a = move_toward(_turn_a, 1.0 if _turn_on else 0.0, delta * 5.0)
 	_turn.queue_redraw()
+
+
+## Street name at the top left ("" hides it); a short lime flash when it changes.
+func set_street(name: String) -> void:
+	var up := name.to_upper()
+	if up == _street.text:
+		return
+	_street.text = up
+	_street_bar.visible = up != ""
+	if up != "":
+		_street.modulate = Color(1.6, 1.6, 1.6)
+		create_tween().tween_property(_street, "modulate", Color.WHITE, 0.6)
 
 
 ## Turn warning (race.gd sets it): dir -1 left / +1 right, metres to the bend; 0 fades it out.

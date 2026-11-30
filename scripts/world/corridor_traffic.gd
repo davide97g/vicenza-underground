@@ -10,7 +10,11 @@ extends "res://scripts/world/traffic.gd"
 ##  - a window of vehicles travels with the player (WINDOW_AHEAD / WINDOW_BEHIND): those left
 ##    behind or too far ahead are recycled at the edge of the window, so a 14 km sprint never
 ##    holds more than a dozen vehicles;
-##  - Italian fleet only (hatch, minivan, truck, bus, garbage truck), Italian bus boards.
+##  - Italian fleet only (hatch, minivan, truck, bus, garbage truck), Italian bus boards;
+##  - crashes are physical: when a racer touches a vehicle (car.gd -> crash()) it becomes a
+##    RigidBody3D with its real mass and speed for a while, so both cars move by momentum
+##    (and lift a little on a hard hit); once it settles upright on the road it drives on,
+##    otherwise it stays as a wreck until the window leaves it behind.
 ## Speeds: track.zones "highway" (the Statale) x1.4, "street" x0.85 of each vehicle's cruise.
 
 const WINDOW_AHEAD := 520.0
@@ -95,6 +99,7 @@ func _spawn_same(s: float) -> void:
 	_spawn(kind, s, 0, _lane_lat(i, 0, kind))
 	var v: Dictionary = vehicles[vehicles.size() - 1]
 	_dress(v["model"], kind)
+	(v["body"] as Node).set_meta("traffic", self)
 
 
 func _spawn_oncoming_at(s: float) -> void:
@@ -120,6 +125,7 @@ func _spawn_oncoming_at(s: float) -> void:
 	body.add_child(model)
 	var vr: Array = spec["v"]
 	var cruise := _rng.randf_range(vr[0], vr[1])
+	body.set_meta("traffic", self)
 	oncoming.append({"node": body, "kind": kind, "path": 0, "u": track.length - s, "lane": 1,
 		"v": cruise, "cruise": cruise, "len": spec["len"], "r": spec["r"], "model": mdl, "brake": false})
 
@@ -202,6 +208,7 @@ func _physics_process(delta: float) -> void:
 	if ps is Array and not (ps as Array).is_empty():
 		_player_s = float(track.dists[int(ps[0]["idx"])])
 	super._physics_process(delta)
+	_update_wrecks(delta)
 	_recycle()
 
 
@@ -210,7 +217,7 @@ func _recycle() -> void:
 		var d := _ds(float(v["s"]))
 		var out: bool = d < -WINDOW_BEHIND or d > WINDOW_AHEAD + 120.0 or (not _closed and float(v["s"]) > track.length - 15.0) \
 			or (not _allowed(float(v["s"])) and d > 60.0)
-		if out and not v["knocked"]:
+		if out and not v["knocked"] and v.get("wreck") == null:
 			var s := _edge_s()
 			if s < 0.0:
 				_park(v["body"], false)
@@ -227,6 +234,8 @@ func _recycle() -> void:
 			v["yaw"] = 0.0
 			_park(v["body"], true)
 	for o in oncoming:
+		if o.get("wreck") != null:
+			continue
 		var s: float = float(track.length) - float(o["u"])
 		var d := _ds(s)
 		if d < -WINDOW_BEHIND or d > WINDOW_AHEAD + 150.0 or (not _allowed(s) and d > 60.0):
@@ -241,6 +250,8 @@ func _recycle() -> void:
 
 ## Oncoming: drive the race route backwards in the left half of the road.
 func _drive_oncoming(o: Dictionary, dt: float) -> void:
+	if o.get("wreck") != null:
+		return
 	var L: float = track.length
 	var gap := 999.0
 	var lead_v: float = o["cruise"]
@@ -349,3 +360,185 @@ func nearby(s: float, ahead: float) -> Array:
 			out.append({"ds": ds, "lat": lat, "tlat": lat, "v": -float(o["v"]),
 				"half_w": float(KINDS[o["kind"]]["w"]) * 0.5, "len": o["len"]})
 	return out
+
+
+# --------------------------------------------------------------------------------------
+# Crashes
+# --------------------------------------------------------------------------------------
+
+## Wrecks are skipped by the kinematic driving; their dict follows the wreck (s / u, speed 0)
+## so the vehicles behind brake for it, and one that still touches it joins the crash.
+func _drive(v: Dictionary, dt: float) -> void:
+	if v.get("wreck") == null:
+		super._drive(v, dt)
+
+
+func _apply(v: Dictionary, dt: float) -> void:
+	if v.get("wreck") == null:
+		super._apply(v, dt)
+
+
+## Racer contact is physical now (crash), not the scripted knock of the base class.
+func _check_hits(_v: Dictionary) -> void:
+	pass
+
+
+func _ghost_s() -> float:
+	return fposmod(_player_s + track.length * 0.5, track.length) if _closed else -10000.0
+
+
+## A racer touched traffic body `tb` (car.gd, deferred): swap the kinematic vehicle for a
+## rigid body with its mass and velocity; the physics engine does the rest.
+func crash(tb: Node, car: RigidBody3D, car_vel: Vector3) -> void:
+	if not is_instance_valid(tb) or not is_instance_valid(car):
+		return
+	var d: Dictionary = {}
+	var same := true
+	for v in vehicles:
+		if v["body"] == tb:
+			d = v
+	if d.is_empty():
+		same = false
+		for o in oncoming:
+			if o["node"] == tb:
+				d = o
+	if d.is_empty() or d.get("wreck") != null:
+		return
+	var body := tb as Node3D
+	var kind: String = d["kind"]
+	var spec: Dictionary = KINDS[kind]
+	var vel := -body.global_basis.z * float(d["v"])
+	var rb := RigidBody3D.new()
+	rb.name = "Wreck_" + str(body.name)
+	rb.mass = float(spec["mass"])
+	rb.collision_layer = 1
+	rb.collision_mask = 1
+	rb.linear_damp = 0.12
+	rb.angular_damp = 0.8
+	rb.center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
+	rb.center_of_mass = Vector3(0, float(spec["h"]) * 0.33, 0)
+	var pm := PhysicsMaterial.new()
+	pm.friction = 0.85
+	pm.bounce = 0.12
+	rb.physics_material_override = pm
+	for c in body.get_children():
+		if c is CollisionShape3D:
+			var cs := CollisionShape3D.new()
+			cs.shape = (c as CollisionShape3D).shape
+			cs.position = (c as CollisionShape3D).position
+			rb.add_child(cs)
+	add_child(rb)
+	rb.global_transform = body.global_transform
+	var mdl: Dictionary = d["model"]
+	var model: Node3D = mdl["node"]
+	d["model_xf"] = model.transform
+	model.reparent(rb, true)
+	_park(body, false)
+	# Closing speed decides how hard it goes: a little lift and spin past ~40 km/h, never a rocket.
+	var sev := (car_vel - vel).length()
+	var lift := clampf((sev - 11.0) * 0.12, 0.0, 2.6)
+	var side := body.global_basis.x.dot((car_vel - vel).normalized() if sev > 0.1 else Vector3.ZERO)
+	rb.linear_velocity = vel + Vector3.UP * lift
+	rb.angular_velocity = Vector3.UP * clampf(side * sev * 0.06 + _rng.randf_range(-0.3, 0.3), -2.5, 2.5) \
+		+ body.global_basis.z * clampf(side * lift * 0.25, -0.8, 0.8)
+	if sev > 15.0:
+		car.apply_central_impulse(Vector3.UP * car.mass * clampf((sev - 15.0) * 0.06, 0.0, 1.2))
+	d["wreck"] = rb
+	d["wreck_t"] = 0.0
+	d["wreck_still"] = 0.0
+	d["hazard"] = true
+	if same:
+		d["knocked"] = false
+		stats["knocks"] += 1
+		_maybe_honk(d, 0.8)
+
+
+func _update_wrecks(dt: float) -> void:
+	for v in vehicles:
+		if v.get("wreck") != null:
+			_wreck_tick(v, dt, true)
+	for o in oncoming:
+		if o.get("wreck") != null:
+			_wreck_tick(o, dt, false)
+
+
+func _wreck_tick(d: Dictionary, dt: float, same: bool) -> void:
+	var rb: RigidBody3D = d["wreck"]
+	d["wreck_t"] = float(d["wreck_t"]) + dt
+	var p := rb.global_position
+	var i: int = track.nearest_sample(p)
+	var off: Vector3 = p - track.pts[i]
+	var ws := float(track.dists[i]) + off.dot(track.tans[i])
+	if _closed:
+		ws = fposmod(ws, track.length)
+	d["v"] = 0.0
+	if same:
+		d["s"] = ws
+		d["lat"] = off.dot(track.rights[i])
+		d["lane"] = _nearest_lane(i, float(d["lat"]), d["kind"])
+	else:
+		d["u"] = track.length - ws
+	_chain(rb, d)
+	var still := rb.linear_velocity.length() < 0.7 and rb.angular_velocity.length() < 0.5
+	d["wreck_still"] = float(d["wreck_still"]) + dt if still else 0.0
+	var behind := _ds(ws) < -WINDOW_BEHIND or _ds(ws) > WINDOW_AHEAD + 200.0 or p.y < -500.0
+	if same and float(d["wreck_still"]) > 1.2 and rb.global_basis.y.y > 0.85:
+		var lat := off.dot(track.rights[i])
+		var wf := -rb.global_basis.z
+		var yaw := atan2(-wf.dot(track.rights[i]), wf.dot(track.tans[i]))
+		if absf(lat) < float(track.road_hw[i]) + 0.5 and absf(yaw) < 1.7:
+			_end_wreck(d, same)
+			d["s"] = ws
+			d["lat"] = lat
+			d["tlat"] = lat
+			d["lat_v"] = 0.0
+			d["k_lat_v"] = 0.0
+			d["yaw"] = yaw
+			d["yaw_v"] = 0.0
+			d["v"] = 0.0
+			d["stop_t"] = _rng.randf_range(2.5, 4.0)
+			d["cool"] = 1.5
+			d["lane"] = _nearest_lane(i, lat, d["kind"])
+			_park(d["body"], true)
+			super._apply(d, 0.0)
+			return
+	if behind or float(d["wreck_t"]) > 45.0:
+		_end_wreck(d, same)
+		if same:
+			d["s"] = _ghost_s()      # out of the window: _recycle puts it back at the edge
+		else:
+			d["u"] = track.length - _ghost_s() if _closed else track.length + 10000.0
+
+
+## A kinematic vehicle running into a wreck crashes too (pile-up) instead of shoving it.
+func _chain(rb: RigidBody3D, wd: Dictionary) -> void:
+	var p := rb.global_position
+	var r0 := float(wd["len"]) * 0.5
+	for list: Array in [vehicles, oncoming]:
+		for d in list:
+			if d == wd or d.get("wreck") != null:
+				continue
+			var b: Node3D = d["body"] if d.has("body") else d["node"]
+			if not b.visible:
+				continue
+			var reach := r0 + float(d["len"]) * 0.5 + 0.4
+			var q := b.global_position
+			if absf(q.y - p.y) > 3.0 or Vector2(q.x - p.x, q.z - p.z).length() > reach:
+				continue
+			# Close enough: test the vehicle's box against the wreck's centre line.
+			var lp := b.global_transform.affine_inverse() * p
+			var hw := (float(d["half_w"]) if d.has("half_w") else float(KINDS[d["kind"]]["w"]) * 0.5) + 1.1
+			if absf(lp.x) < hw and absf(lp.z) < reach:
+				crash(b, rb, rb.linear_velocity)
+
+
+func _end_wreck(d: Dictionary, same: bool) -> void:
+	var rb: RigidBody3D = d["wreck"]
+	var mdl: Dictionary = d["model"]
+	var model: Node3D = mdl["node"]
+	var body: Node3D = d["body"] if same else d["node"]
+	model.reparent(body, false)
+	model.transform = d["model_xf"]
+	rb.queue_free()
+	d["wreck"] = null
+	d["hazard"] = false

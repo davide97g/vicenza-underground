@@ -8,8 +8,10 @@ extends Node3D
 ## half_w, dists, racing_line, line_speed, nearest_sample, start_transform…) so race.gd,
 ## the AI, the HUD minimap and the drift scorer work unchanged.
 ##
-## The course is fenced by invisible walls along both road edges (plus the sidewalk), with
-## barriers (transenne) where a side street opens, so the real town stays the backdrop.
+## The course is fenced by visible site fences well away from the road (FENCE_GAP, wider at
+## junctions and roundabouts, so a roundabout can be taken either way and the side streets
+## are there to cut through); only bridges keep a wall at the parapet. Off the tarmac a car
+## runs at about 0.75x (surface_at / car.offroad).
 ##
 ##   var t := CorridorTrack.new(); add_child(t); await t.build("montecchio-vicenza")
 
@@ -17,6 +19,7 @@ signal loading(fraction: float, label: String)
 
 const OsmWorld := preload("res://scripts/geo/osm_world.gd")
 const OsmTiles := preload("res://scripts/geo/osm_tiles.gd")
+const Landmarks := preload("res://scripts/world/landmarks.gd")
 const ROUTES := "res://data/map/routes.json"
 const MANIFEST := "res://data/map/manifest.json"
 const TILES := "res://data/map/tiles/%s.json.gz"
@@ -24,10 +27,14 @@ const TILES := "res://data/map/tiles/%s.json.gz"
 const STEP := 2.0                ## metres between centre-line samples
 const WALL_PAD := 1.9            ## wall this far outside the road edge (sidewalk)
 const WALL_H := 3.0
+const FENCE_GAP := 16.0          ## fence this far past the road edge…
+const FENCE_GAP_JUNCTION := 34.0 ## …and this far near roundabouts / tight junctions
+const FENCE_H := 1.35
 const NEAR := 460.0              ## tiles within this of the player are kept built
 const AHEAD := 1100.0            ## …and along the route this far ahead of the leader
 const DROP := 900.0              ## tiles farther than this from every car are dropped
-const START_AHEAD := 700.0       ## built before the countdown
+const START_AHEAD := 700.0
+const RACE_SLICE_MS := 4         ## world build budget per frame once the race is on       ## built before the countdown
 
 var pts: PackedVector3Array = []
 var tans: PackedVector3Array = []
@@ -93,7 +100,9 @@ func build(route_id: String) -> void:
 	_sample(flat, route.get("widths", []), route.get("streets", []), route.get("bridges", []))
 	_compute_racing_line()
 	_build_walls()
+	_build_guides()
 	world.keepout = in_course
+	world.skip_buildings = Landmarks.skip_ids()   # their generic extrusions give way to the models
 	# First tiles: everything near the start and a stretch ahead.
 	var first: Array = []
 	for k in _keys_for(pts[0], START_AHEAD, 0):
@@ -104,6 +113,14 @@ func build(route_id: String) -> void:
 	await world.build_tiled(_manifest, first)
 	for d: Dictionary in first:
 		_want[str(d.tile)] = true
+	# Real landmarks (Basilica Palladiana, Torre Bissara, castles…): built once, seen from afar.
+	var lm := Landmarks.new()
+	lm.name = "Landmarks"
+	add_child(lm)
+	lm.build(world, pts)
+	# While racing, tiles ahead are built in small slices (the loading overlay is gone; at
+	# 14 ms a frame the mesh uploads made the game stutter as the props came in).
+	world.slice_ms = RACE_SLICE_MS if not OS.has_feature("web") else 3
 	print("corridor: %s %.1f km, %d samples, %d first tiles" % [route_id, length / 1000.0, pts.size(), n])
 	loading.emit(1.0, "Pronto")
 
@@ -360,9 +377,12 @@ func _build_walls() -> void:
 	body.name = "CourseWalls"
 	add_child(body)
 	var m := pts.size()
-	var faces := PackedVector3Array()
+	var faces := _build_fences()
+	# Bridges: a wall at the parapet (falling into the river is no fun).
 	for side: float in [-1.0, 1.0]:
 		for i in range(0, m if closed else m - 1):
+			if not _on_bridge(i):
+				continue
 			var j := (i + 1) % m
 			var a := pts[i] + rights[i] * side * wall_off(i) + Vector3.DOWN * 1.0
 			var b := pts[j] + rights[j] * side * wall_off(j) + Vector3.DOWN * 1.0
@@ -372,9 +392,9 @@ func _build_walls() -> void:
 	# End caps: behind the grid and past the finish.
 	for k: int in ([] if closed else [0, m - 1]):
 		var c := pts[k] + (tans[k] * (-6.0 if k == 0 else 25.0))
-		var l := c - rights[k] * (half_w[k] + WALL_PAD + 1.0) + Vector3.DOWN
-		var r := c + rights[k] * (half_w[k] + WALL_PAD + 1.0) + Vector3.DOWN
-		faces.append_array([l, r, r + Vector3.UP * 5.0, l, r + Vector3.UP * 5.0, l + Vector3.UP * 5.0])
+		var l := c - rights[k] * (half_w[k] + FENCE_GAP_JUNCTION + 4.0) + Vector3.DOWN * 4.0
+		var r := c + rights[k] * (half_w[k] + FENCE_GAP_JUNCTION + 4.0) + Vector3.DOWN * 4.0
+		faces.append_array([l, r, r + Vector3.UP * 12.0, l, r + Vector3.UP * 12.0, l + Vector3.UP * 12.0])
 	var shape := ConcavePolygonShape3D.new()
 	shape.backface_collision = true
 	shape.set_faces(faces)
@@ -400,6 +420,228 @@ func _build_walls() -> void:
 	var fcs := CollisionShape3D.new()
 	fcs.shape = fshape
 	body.add_child(fcs)
+
+
+func _on_bridge(i: int) -> bool:
+	for k in range(-4, 5):
+		var j := _w(i + k, pts.size())
+		if _bridge[j] == 1:
+			return true
+	return false
+
+
+## Distance from p to the nearest course edge (road edge, any part of the route), up to ~48 m.
+func _course_clearance(p: Vector3) -> float:
+	var c := _cell(p)
+	var best := 1.0e9
+	for dx in range(-2, 3):
+		for dz in range(-2, 3):
+			for i: int in _grid.get(c + Vector2i(dx, dz), []):
+				best = minf(best, Vector2(pts[i].x - p.x, pts[i].z - p.z).length() - half_w[i])
+	return best
+
+
+## Fence lines both sides: offset FENCE_GAP past the road (more near junctions), dropped where
+## the offset point would come close to another stretch of the course (inner side of tight
+## bends, loops, the route passing back nearby) or on bridges. Returns collision faces, adds
+## the meshes (chunks of FENCE_CHUNK points).
+const FENCE_STEP := 2          ## every 2 samples = 4 m
+const FENCE_CHUNK := 60
+
+func _build_fences() -> PackedVector3Array:
+	var t0 := Time.get_ticks_msec()
+	var m := pts.size()
+	var junction := PackedByteArray()
+	junction.resize(m)
+	for i in m:
+		if absf(_curv_s[i]) > 1.0 / 45.0:
+			for k in range(-25, 26):
+				junction[_w(i + k, m)] = 1
+	var faces := PackedVector3Array()
+	var lines: Array = []
+	for side: float in [-1.0, 1.0]:
+		var line := PackedVector3Array()
+		for i in range(0, m, FENCE_STEP):
+			var gap := FENCE_GAP_JUNCTION if junction[i] == 1 else FENCE_GAP
+			var f := pts[i] + rights[i] * side * (half_w[i] + gap)
+			var ok := not _on_bridge(i) and _course_clearance(f) > gap * 0.7
+			if ok:
+				f.y = world.elev.height(f.x, f.z)
+				if not line.is_empty() and line[line.size() - 1].distance_to(f) > 14.0:
+					ok = false
+			if ok:
+				line.append(f)
+			if not ok or i + FENCE_STEP >= m:
+				if line.size() >= 3:
+					lines.append(line)
+				line = PackedVector3Array()
+				if ok:
+					line.append(f)
+		if closed and line.size() >= 3:
+			lines.append(line)
+	for line: PackedVector3Array in lines:
+		for k in line.size() - 1:
+			var a := line[k] + Vector3.DOWN * 1.5
+			var b := line[k + 1] + Vector3.DOWN * 1.5
+			var h := Vector3.UP * (FENCE_H + 2.5)
+			faces.append_array([a, b, b + h, a, b + h, a + h])
+		var k0 := 0
+		while k0 < line.size() - 1:
+			_fence_mesh(line.slice(k0, mini(k0 + FENCE_CHUNK + 1, line.size())))
+			k0 += FENCE_CHUNK
+	var n := 0
+	for line: PackedVector3Array in lines:
+		n += line.size()
+	print("corridor: fences %d lines, %.1f km, %d ms" % [lines.size(), n * FENCE_STEP * STEP / 1000.0, Time.get_ticks_msec() - t0])
+	return faces
+
+
+var _fence_mat: StandardMaterial3D
+var _post_mat: StandardMaterial3D
+
+## Orange site-fence mesh panels (two-sided, slightly glowing at night) + white posts.
+func _fence_mesh(line: PackedVector3Array) -> void:
+	if _fence_mat == null:
+		_fence_mat = StandardMaterial3D.new()
+		_fence_mat.albedo_color = Color(1.0, 0.42, 0.08, 0.82)
+		_fence_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS
+		_fence_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		_fence_mat.emission_enabled = true
+		_fence_mat.emission = Color(1.0, 0.35, 0.05)
+		_fence_mat.emission_energy_multiplier = 0.35
+		_fence_mat.roughness = 0.8
+		_post_mat = StandardMaterial3D.new()
+		_post_mat.albedo_color = Color(0.92, 0.92, 0.9)
+		_post_mat.roughness = 0.5
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for k in line.size() - 1:
+		var a := line[k]
+		var b := line[k + 1]
+		var n := Vector3(b.z - a.z, 0.0, a.x - b.x).normalized()
+		for band: Vector2 in [Vector2(0.15, 0.95), Vector2(1.08, FENCE_H)]:
+			var a0 := a + Vector3.UP * band.x
+			var b0 := b + Vector3.UP * band.x
+			var a1 := a + Vector3.UP * band.y
+			var b1 := b + Vector3.UP * band.y
+			st.set_normal(n)
+			for v in [a0, b0, b1, a0, b1, a1]:
+				st.add_vertex(v)
+	var mi := MeshInstance3D.new()
+	mi.mesh = st.commit()
+	mi.material_override = _fence_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.visibility_range_end = 700.0
+	add_child(mi)
+	var post := BoxMesh.new()
+	post.size = Vector3(0.09, FENCE_H + 0.1, 0.09)
+	post.material = _post_mat
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = post
+	mm.instance_count = line.size()
+	for k in line.size():
+		mm.set_instance_transform(k, Transform3D(Basis(), line[k] + Vector3.UP * (FENCE_H * 0.5)))
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.visibility_range_end = 450.0
+	add_child(mmi)
+
+
+## Route guide: glowing chevrons painted on the tarmac along the centre line, every
+## GUIDE_EVERY m and denser (GUIDE_JUNCTION m) through junctions and roundabouts, where the
+## fences are far and the way on is not obvious. Chunked MultiMeshes, faded with distance.
+const GUIDE_EVERY := 20.0
+const GUIDE_JUNCTION := 8.0
+const GUIDE_CHUNK := 40
+
+func _build_guides() -> void:
+	var m := pts.size()
+	var junction := PackedByteArray()
+	junction.resize(m)
+	for i in m:
+		if absf(_curv_s[i]) > 1.0 / 60.0:
+			for k in range(-10, 16):   # lead in a little before the turn
+				junction[_w(i + k, m)] = 1
+	var xfs: Array[Transform3D] = []
+	var next := float(layout.start_offset) + 20.0
+	for i in m:
+		if dists[i] < next:
+			continue
+		if not closed and i > finish_index():
+			break
+		next = dists[i] + (GUIDE_JUNCTION if junction[i] == 1 else GUIDE_EVERY)
+		var p := pts[i]
+		p.y = maxf(p.y, world.elev.height(p.x, p.z) + 0.08) + 0.07
+		var fwd := tans[i]
+		var up := rights[i].cross(fwd).normalized()
+		if up.y < 0.0:
+			up = -up
+		xfs.append(Transform3D(Basis(rights[i], up, -fwd), p))
+	var mesh := _chevron_mesh()
+	var k0 := 0
+	while k0 < xfs.size():
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = mesh
+		var n := mini(GUIDE_CHUNK, xfs.size() - k0)
+		mm.instance_count = n
+		for k in n:
+			mm.set_instance_transform(k, xfs[k0 + k])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.name = "RouteGuide"
+		mmi.multimesh = mm
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_end = 320.0
+		mmi.visibility_range_end_margin = 40.0
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		add_child(mmi)
+		k0 += n
+	print("corridor: %d route arrows" % xfs.size())
+
+
+## Two flat chevrons (pointing -Z = forward), 3.4 m wide, glowing cyan.
+func _chevron_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_normal(Vector3.UP)
+	var w := 1.7       # half width
+	var t := 0.7       # stroke thickness (along z)
+	var h := 1.6       # how far the tip leads the wings
+	for z0: float in [0.0, 2.1]:
+		# Left arm then right arm: quads from the wing tip to the centre tip.
+		for sx: float in [-1.0, 1.0]:
+			var a := Vector3(sx * w, 0, z0 + h)          # wing back
+			var b := Vector3(sx * w, 0, z0 + h + t)
+			var c := Vector3(0, 0, z0)                   # tip
+			var d := Vector3(0, 0, z0 + t)
+			for v in ([a, c, d, a, d, b] if sx < 0.0 else [a, d, c, a, b, d]):
+				st.add_vertex(v)
+	var mesh := st.commit()
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = Color(0.1, 0.95, 1.0, 0.9)
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.emission_enabled = true
+	mat.emission = Color(0.1, 0.9, 1.0)
+	mat.emission_energy_multiplier = 2.2
+	mat.render_priority = 1
+	mesh.surface_set_material(0, mat)
+	return mesh
+
+
+## "road" on the tarmac (the course ribbon or any drivable OSM road), else "off".
+func surface_at(p: Vector3, hint := -1) -> String:
+	var i := nearest_sample(p, hint, 40)
+	if i >= 0:
+		var d := Vector2(p.x - pts[i].x, p.z - pts[i].z)
+		if absf(d.dot(Vector2(rights[i].x, rights[i].z))) < half_w[i] + 1.2 and d.length() < half_w[i] + 6.0:
+			return "road"
+	if world and world.road_clearance(p.x, p.z, false) < 0.6:
+		return "road"
+	return "off"
 
 
 # --------------------------------------------------------------------------------------
@@ -484,7 +726,7 @@ func _process(delta: float) -> void:
 			world.remove_tile(key)
 			_want.erase(ks)
 			if _log:
-				print("[stream] -%s" % ks)
+				print("[stream] -%s at %.1f" % [ks, Time.get_ticks_msec() / 1000.0])
 	# Queued tiles that are no longer wanted: skip them.
 	_queue = _queue.filter(func(k: String) -> bool:
 		if wanted.has(k):
@@ -515,6 +757,8 @@ func _stream() -> void:
 		var d: Variant = _load_tile(k)
 		if d is Dictionary:
 			var t0 := Time.get_ticks_msec()
+			if _log:
+				print("[stream] start %s at %.1f" % [k, Time.get_ticks_msec() / 1000.0])
 			await world.add_tile(d)
 			if _log:
 				print("[stream] +%s %d ms, queue %d, built %d" % [k, Time.get_ticks_msec() - t0, _queue.size(), world.tiles.size()])

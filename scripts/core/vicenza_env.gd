@@ -6,7 +6,9 @@ extends "res://scripts/core/night_env.gd"
 ##              camera onto the nearest lamp heads), lit windows, wet tarmac if it rains
 ## Reuses NightEnv's rain/splash; set_time() replaces the neon moods.
 
-const LAMP_POOL := 10
+const LAMP_POOL := 6           ## Compatibility renderer: every light is a draw pass per lit object
+const LAMP_POOL_WEB := 3       ## WebGL2: same cost model, slower GPUs
+var WEB := OS.has_feature("web")
 const SODIUM := Color(1.0, 0.62, 0.28)
 
 var time := "notte"
@@ -25,7 +27,9 @@ func _ready() -> void:
 	_sun.directional_shadow_max_distance = 160.0
 	add_child(_sun)
 	_day_sky = ProceduralSkyMaterial.new()
-	for i in LAMP_POOL:
+	if WEB:
+		_sun.directional_shadow_max_distance = 90.0
+	for i in (LAMP_POOL_WEB if WEB else LAMP_POOL):
 		var l := OmniLight3D.new()
 		l.light_color = SODIUM
 		l.omni_range = 24.0

@@ -44,6 +44,8 @@ func _initialize() -> void:
 	car.add_child(shape)
 	root3d.add_child(car)
 	car.position = Vector3(0, 0.6, 0)
+	car.set("offroad", OS.get_environment("OFFROAD") == "1")   # OFFROAD=1: off-tarmac malus
+	car.set("handbrake_drift_only", OS.get_environment("GRIP") == "1")   # GRIP=1: non-drift races
 
 
 func _physics_process(delta: float) -> bool:

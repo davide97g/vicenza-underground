@@ -53,6 +53,8 @@ var ghost: Node3D              ## best-lap ghost (circuit / time / drift on this
 var clips: Node3D              ## drift clipping zones (drift events)
 var drag: Node                 ## drag.gd (drag events)
 var _street := ""
+var _street_cand := ""            ## a new name must hold for a few checks (no flicker at junctions)
+var _street_n := 0
 var track_id := ""
 var new_lap_record := false
 
@@ -112,7 +114,7 @@ func setup(ev: Dictionary, player_cfg: Dictionary) -> void:
 	camera.snap()
 	env.set_follow(camera)
 	env.rain.emitting = bool(Game.settings.get("rain", true))
-	env.set_quality(int(Game.settings.get("quality", 2)))
+	env.set_quality(0 if OS.has_feature("web") else int(Game.settings.get("quality", 2)))   # WebGL2: no SSAO / SSR
 	if track is CorridorTrack:
 		env.world = track.world
 		env.set_time(str(ev.get("time", "notte")), bool(ev.get("wet", false)))
@@ -180,6 +182,7 @@ func _spawn_car(cfg: Dictionary, slot: int, is_player: bool) -> void:
 	c.add_child(shape)
 	var vis: Node3D = CarVisual.new()
 	vis.car = c
+	vis.lite_lights = not is_player
 	c.add_child(vis)
 	add_child(c)
 	vis.set_config(cfg)
@@ -202,6 +205,8 @@ func _spawn_car(cfg: Dictionary, slot: int, is_player: bool) -> void:
 				audio.impact(s))
 	else:
 		c.drift_entry_assist = false
+	c.handbrake_drift_only = str(event.get("type", "")) != "drift"
+	if not is_player:
 		var ai := AiDriver.new()
 		ai.car = c
 		ai.track = track
@@ -280,6 +285,8 @@ func _physics_process(delta: float) -> void:
 	if Input.is_action_just_pressed("camera"):
 		camera.cycle()
 		Game.settings["camera"] = camera.mode
+		if state == "racing":
+			hud.show_center("", "VISUALE  " + camera.mode_name(), 1.0, Color("#19e3ff"))
 	_update_hud()
 
 
@@ -295,6 +302,8 @@ func _update_progress(delta: float) -> void:
 			continue
 		var prev: int = pr["idx"]
 		var idx: int = track.nearest_sample(c.global_position, prev, 40)
+		if track.has_method("surface_at") and (Engine.get_physics_frames() + k) % 6 == 0:
+			c.set("offroad", track.surface_at(c.global_position, prev) == "off")
 		if not bool(track.layout.get("closed", true)):
 			# Point to point: progress is the share of the route, finish past the last metres.
 			idx = maxi(idx, prev - 2) if absi(idx - prev) < 60 else prev
@@ -495,11 +504,20 @@ func _update_hud() -> void:
 		_update_turn(pi)
 		if not bool(track.layout.get("closed", true)):
 			hud.race_info["to_go"] = maxf(float(track.dists[track.finish_index()]) - float(track.dists[pi]), 0.0)
-		# Street name banner when it changes (the real roads are the point of the game).
-		var st: String = track.street_at(pi)
-		if st != "" and st != _street and state in ["racing", "countdown", "intro"]:
-			_street = st
-			hud.toast(st.to_upper())
+		# Street name top left (the real roads are the point of the game): the OSM road under
+		# the car (right off the route too, e.g. the other way round a roundabout), else the route's.
+		if Engine.get_physics_frames() % 15 == 0 or _street == "":
+			var st := ""
+			var w: Variant = track.get("world")
+			if w and player:
+				st = str(w.street_name_at(player.global_position.x, player.global_position.z))
+			if st == "":
+				st = track.street_at(pi)
+			_street_n = _street_n + 1 if st == _street_cand else 0
+			_street_cand = st
+			if _street == "" or _street_n >= 4:
+				_street = st if st != "" else " "
+				hud.set_street(st)
 
 
 ## Seconds to the car ahead / behind (distance along the route over the player's speed).

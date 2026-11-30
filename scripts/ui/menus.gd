@@ -167,7 +167,7 @@ func show_title() -> void:
 func show_main() -> void:
 	_clear()
 	_money.visible = false
-	_back_target = "title"
+	_back_target = "main_root"   # ESC from the menu goes back to the title
 	garage.focus("default")
 	garage.show_car(Game.car_config())
 	_header("MENU", "Montecchio Maggiore — Vicenza · strade vere")
@@ -1141,7 +1141,7 @@ func back() -> void:
 			show_modes()
 		"routes":
 			show_routes(_last_kind)
-		"title":
+		"main_root":
 			show_title()
 	Sfx.ui("back")
 
@@ -1149,7 +1149,7 @@ func back() -> void:
 func _unhandled_input(ev: InputEvent) -> void:
 	if not visible:
 		return
-	if _back_target == "title" and _page and _money.visible == false:
+	if _back_target == "title" and _page:   # title screen: any key/click opens the menu
 		if ev.is_action_pressed("ui_accept") or (ev is InputEventMouseButton and ev.pressed):
 			Sfx.ui("select")
 			show_main()

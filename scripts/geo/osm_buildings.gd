@@ -73,6 +73,8 @@ func build(w: OsmWorld, src: OsmWorld.Src) -> void:
 	var lim: float = world.radius + world.WALL_MARGIN - 5.0 if not src.tiled else INF
 	var n := 0
 	for b: Dictionary in src.doc.get("buildings", []):
+		if world.skip_buildings.has(int(b.get("id", 0))):   # replaced by a custom landmark model
+			continue
 		if world.keepout.is_valid() and _in_keepout(b):
 			continue   # Vicenza Underground: nothing built inside the race course
 		_building(b, lim)

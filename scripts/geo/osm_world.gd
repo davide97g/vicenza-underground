@@ -115,6 +115,7 @@ var slice_ms := SLICE_MS
 ## Longest work between two yields (ms) and where it ended (debug builds), for tests.
 var slice_max_ms := 0
 var slice_max_at := ""
+var _log_slow := "--slow-log" in OS.get_cmdline_user_args()
 
 ## Processed data shared with the builders.
 var roads: Array[Road] = []
@@ -122,6 +123,7 @@ var roads: Array[Road] = []
 var lamp_heads := PackedVector3Array()
 ## Optional: func(p: Vector2) -> bool, true where nothing may be built (the race course).
 var keepout := Callable()
+var skip_buildings := {}       ## OSM building ids not to extrude (custom landmark models, landmarks.gd)
 ## node key (Vector2i, decimetres) -> Array of [road_idx, point_idx]
 var nodes := {}
 ## Junctions: node key -> {"p": Vector2, "arms": Array of [road_idx, point_idx, dir Vector2]}
@@ -926,6 +928,9 @@ func _slice() -> void:
 	var spent := Time.get_ticks_msec() - _slice_t
 	if spent < slice_ms:
 		return
+	if spent > 25 and tiled and _log_slow:
+		var st0 := get_stack()
+		print("[slow] %d ms before %s" % [spent, "%s:%d" % [str(st0[2].source).get_file(), st0[2].line] if st0.size() > 2 else "?"])
 	if spent > slice_max_ms and tiled:  # diagnostics (--stream-test): longest unsliced step
 		slice_max_ms = spent
 		var st := get_stack()

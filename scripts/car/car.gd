@@ -65,6 +65,10 @@ var assist_steer := 0.0
 var drift_mode := false
 ## Player only: power-over / brake-flick / feint entry help. AI drives without it.
 var drift_entry_assist := true
+## Races other than drift: the tail stays planted under power and in corners, a drift starts
+## only from the handbrake (then throttle + steering hold it as usual).
+var handbrake_drift_only := false
+var _hb_latch := 0.0          ## s left in which a slide may turn into a drift (handbrake pulled)
 
 # --- state (read by HUD, audio, camera) ---
 var gear := 1                 ## 1..6, 0 = neutral (unused), -1 = reverse
@@ -85,6 +89,7 @@ var wheel_spin: Array[float] = [0.0, 0.0, 0.0, 0.0]      ## accumulated rotation
 var wheel_contact_point: Array[Vector3] = [Vector3(), Vector3(), Vector3(), Vector3()]
 var steer_angle := 0.0
 var shifting := 0.0
+var offroad := false          ## off the tarmac (set by race.gd): ~0.75x speed
 var surface_wet := 0.0        ## 0..1 (rain): small grip loss, spray
 
 var _prev_compress: Array[float] = [0.0, 0.0, 0.0, 0.0]
@@ -93,6 +98,8 @@ var _limiter_t := 0.0
 var _rev_free := 0.0          ## free-revving rpm when clutch is out / airborne
 var _ray_excl: Array[RID] = []
 var _last_lin := Vector3.ZERO
+var _pre_hit_vel := Vector3.ZERO   ## velocity before touching a traffic vehicle
+var _pre_hit_t := 0.0
 var _prev_vel_yaw := 0.0
 var _had_vel_yaw := false
 var _counter_t := 0.0         ## how long full countersteer has been held (transition)
@@ -303,13 +310,14 @@ func _physics_process(delta: float) -> void:
 			# drift keeps some grip so the slide is controllable.
 			var dk := _dk()
 			# Loose tails are loose under power (or already sliding), planted when cruising.
-			lat_cap *= lerpf(1.0, rear_grip, clampf(throttle * 1.4 + (1.0 if drifting else 0.0), 0.0, 1.0))
+			var loose_by := (1.0 if drifting else 0.0) if handbrake_drift_only else throttle * 1.4 + (1.0 if drifting else 0.0)
+			lat_cap *= lerpf(1.0, rear_grip, clampf(loose_by, 0.0, 1.0))
 			if ebrake:
 				lat_cap *= 0.28
 			var slip_ratio := absf(f_long) / maxf(budget, 1.0)
 			var slip_at := 0.82 - 0.22 * dk
 			if driven[i] and slip_ratio > slip_at and drive != 0:
-				lat_cap *= clampf(1.25 - slip_ratio * 0.55 - 0.15 * dk, 0.32, 1.0)
+				lat_cap *= clampf(1.25 - slip_ratio * 0.55 - 0.15 * dk, 0.75 if handbrake_drift_only and not drifting else 0.32, 1.0)
 			if drifting:
 				# Loose only while the driver asks for angle; wheel straight + lift = grip back.
 				lat_cap *= lerpf(1.0, lerpf(0.8, 0.52, dk), clampf(_drift_want / 0.3, 0.0, 1.0))
@@ -341,7 +349,10 @@ func _physics_process(delta: float) -> void:
 		wheel_spin[i] += (w_speed / wheel_radius) * delta
 
 	# --- aero ---
-	apply_central_force(-lv * lv.length() * DRAG * (0.88 if ability == "overboost" else 1.0))
+	apply_central_force(-lv * lv.length() * DRAG * (0.88 if ability == "overboost" else 1.0) * (1.7 if offroad else 1.0))
+	if offroad and grounded_count > 0 and lv.length() > 1.0:
+		# Grass, gravel, kerbs: rolling resistance (top speed ends up about 0.75x).
+		apply_central_force(-lv.normalized() * mass * 0.45)
 	# Sinfonia V8: high revs fill the bottle.
 	if ability == "sinfonia" and nos_capacity > 0.0 and not nos_active and rpm > redline * 0.85 and throttle > 0.5:
 		nos = minf(nos + 0.045 * delta, 1.0)
@@ -473,7 +484,7 @@ func _engine_force(delta: float) -> float:
 	torque *= 1.0 + slip * (0.15 if ability == "scia" else 0.04)
 	if shifting > 0.0:
 		return 0.0
-	var force := torque * ratio * 0.88 / wheel_radius * thr
+	var force := torque * ratio * 0.88 / wheel_radius * thr * (0.85 if offroad else 1.0)
 	if gear == -1:
 		force = -force * 0.6
 		if v < -9.0:
@@ -499,7 +510,9 @@ func _assists(delta: float, up: Vector3, fwd: Vector3, right: Vector3, spd: floa
 		if (dir == _trans_dir and abs_angle > 0.28) or _trans_t > 0.9 or spd < 9.0:
 			_trans_dir = 0.0
 	# Enter/exit drift state with hysteresis (drifty cars break loose sooner).
-	if not drifting and abs_angle > 0.22 - 0.08 * dk and spd > 11.0:
+	_hb_latch = 0.7 if handbrake and spd > 10.0 else maxf(_hb_latch - delta, 0.0)
+	var may_drift := not handbrake_drift_only or _hb_latch > 0.0
+	if not drifting and may_drift and abs_angle > 0.22 - 0.08 * dk and spd > 11.0:
 		drifting = true
 	elif drifting and _trans_dir == 0.0 and (abs_angle < 0.09 or spd < 7.0):
 		drifting = false
@@ -530,7 +543,7 @@ func _assists(delta: float, up: Vector3, fwd: Vector3, right: Vector3, spd: floa
 	target_yaw = clampf(target_yaw, -yaw_cap * 1.05, yaw_cap * 1.05)
 	var turn := -signf(steer)
 	_loose_t = maxf(_loose_t - delta, 0.0)
-	if drift_entry_assist and not drifting and spd > 12.0 and absf(steer) > 0.45:
+	if drift_entry_assist and not handbrake_drift_only and not drifting and spd > 12.0 and absf(steer) > 0.45:
 		# Ways in, like a real drifter (but forgiving): power-over on a RWD/AWD car,
 		# brake-flick (weight onto the nose), and a feint (quick steer one way, then the other).
 		var kick := 0.0
@@ -618,10 +631,24 @@ func _on_body_entered(body: Node) -> void:
 
 ## Wall scrape: bleed some speed and kill spin so walls guide instead of trap.
 func _integrate_forces(state: PhysicsDirectBodyState3D) -> void:
+	_pre_hit_t = maxf(_pre_hit_t - state.step, 0.0)
 	for c in state.get_contact_count():
 		var n := state.get_contact_local_normal(c)
-		# Traffic is kinematic (infinite mass): never let a crash launch the car into the air.
-		if state.get_contact_collider_object(c) is AnimatableBody3D:
+		var other := state.get_contact_collider_object(c)
+		# Traffic drives kinematic (infinite mass, a wall). On contact it turns into a real
+		# body (corridor_traffic.crash) and the car keeps the speed it had, so the next step
+		# is a proper crash between two masses.
+		if other is AnimatableBody3D and (other as Node).has_meta("traffic"):
+			if _pre_hit_t <= 0.0:
+				_pre_hit_vel = _last_lin
+			_pre_hit_t = 0.15
+			# Until it turns rigid it is still a kinematic wall pushing in: no launch off it.
+			state.linear_velocity = Vector3(_pre_hit_vel.x, clampf(_pre_hit_vel.y, -4.0, 1.0), _pre_hit_vel.z)
+			state.angular_velocity = state.angular_velocity.limit_length(2.5)
+			((other as Node).get_meta("traffic") as Object).call_deferred("crash", other, self, _pre_hit_vel)
+			continue
+		# Other kinematic bodies: never let a contact launch the car into the air.
+		if other is AnimatableBody3D:
 			var lv := state.linear_velocity
 			if lv.y > 1.5 or lv.y < -4.0:
 				state.linear_velocity = Vector3(lv.x, clampf(lv.y, -4.0, 1.5), lv.z)

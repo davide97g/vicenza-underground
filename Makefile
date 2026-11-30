@@ -31,3 +31,9 @@ world:
 
 traffic:
 	blender -b --python tools/blender/traffic/build_traffic.py
+
+# Optimised desktop build (release, Forward+, universal): build/macos/Vicenza Underground.app
+.PHONY: mac
+mac:
+	mkdir -p build/macos
+	$(GODOT) --headless --path . --export-release "macOS" "build/macos/Vicenza Underground.app"
